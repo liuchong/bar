@@ -136,7 +136,7 @@ struct SettingsView: View {
                     Text("Bar · macOS 27.2+").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if let message = model.message ?? model.imageMessage {
+            if let message = model.message ?? model.imageMessage ?? model.registrationWarning {
                 Section { Text(message).font(.callout).foregroundStyle(.secondary) }
             }
         }.formStyle(.grouped)
@@ -150,7 +150,7 @@ struct SettingsView: View {
                     .accessibilityLabel("刷新图标")
                     .help("刷新图标").disabled(model.capturingImages)
             }.padding(16)
-            if let message = model.message ?? model.imageMessage {
+            if let message = model.message ?? model.imageMessage ?? model.registrationWarning {
                 Text(message).font(.callout).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.bottom, 8)
             }

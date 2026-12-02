@@ -9,6 +9,7 @@ import OSLog
 enum NativePlacement {
     private static var arranging = false
     static func releaseInput() { NativePointer.cancel() }
+
     @MainActor private struct SettingsFocus {
         weak var window: NSWindow?
         let owners: Set<String>
@@ -23,13 +24,12 @@ enum NativePlacement {
                   !app.isActive || !window.isKeyWindow,
                   let owner = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
                   owners.contains(owner) else { return }
-            // Restore only focus lost to the native placement gesture. An unrelated
-            // application chosen by the user must keep its focus.
             app.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             Logger(subsystem: "com.liuchong.bar", category: "Lifecycle").notice("Settings focus restored after native placement")
         }
     }
+
     /// Move our own entry before the preserved native band, without dragging its icons.
     static func moveEntry(before bundles: Set<String>, anchor: @escaping () -> CGRect?,
                           scan: @escaping (String) async -> [MenuItem]) async -> Bool {
@@ -43,7 +43,9 @@ enum NativePlacement {
         defer { arranging = false }
         func preserved() async -> [MenuItem] {
             var result: [MenuItem] = []
-            for bundle in bundles { result += await scan(bundle) }
+            for bundle in bundles {
+                result += await scan(bundle).filter(\.isVisibleOnBar)
+            }
             return result
         }
         guard let bar = anchor() else { return false }
@@ -64,16 +66,24 @@ enum NativePlacement {
         let moved = await NativePointer.drag(from: source, to: destination)
         guard moved else { return false }
         defer { focus.restore() }
-        try? await Task.sleep(for: .milliseconds(180))
-        guard !Task.isCancelled, let updated = anchor() else { return false }
-        let refreshed = await preserved().filter { item in item.frame.width > 1 && item.frame.height > 1 &&
-            abs(item.frame.midY - updated.midY) < max(item.frame.height, updated.height) &&
-            displays.contains(where: { $0.contains(item.frame) && $0.contains(updated) }) }
-        return Set(refreshed.map(\.bundle)) == Set(row.map(\.bundle)) && refreshed.allSatisfy {
-            $0.frame.width > 1 && $0.frame.minX >= updated.maxX - 1
+        // Wait up to 400ms in bounded steps for MenuBarAgent to settle after the drag.
+        for _ in 0..<4 {
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled, let updated = anchor() else { return false }
+            let refreshed = await preserved().filter { item in item.frame.width > 1 && item.frame.height > 1 &&
+                abs(item.frame.midY - updated.midY) < max(item.frame.height, updated.height) &&
+                displays.contains(where: { $0.contains(item.frame) && $0.contains(updated) }) }
+            if Set(refreshed.map(\.bundle)) == Set(row.map(\.bundle)) && refreshed.allSatisfy({
+                $0.frame.width > 1 && $0.frame.minX >= updated.maxX - 1
+            }) {
+                return true
+            }
         }
+        return false
     }
-    /// Pins remain native status items. Reorder only after a configuration or application change.
+
+    /// Pins remain native status items. Reorder only on explicit pinned configuration changes
+    /// or user-triggered reorganization, using live on-screen MenuBarAgent coordinates.
     static func order(_ items: [MenuItem], side: ItemSide, preservedIDs: Set<String> = [], anchor: @escaping () -> CGRect?,
                       scan: @escaping (String) async -> [MenuItem]) async -> Set<String> {
         guard !items.isEmpty else { return [] }
@@ -85,21 +95,32 @@ enum NativePlacement {
         guard !arranging else { return Set(items.map(\.bundle)) }
         arranging = true
         defer { arranging = false }
-        var fresh: [String: MenuItem] = [:]
-        for bundle in Set(items.map(\.bundle)) { for item in await scan(bundle) { fresh[item.id] = item } }
-        func matches(_ bar: CGRect) -> Bool {
-            let frames = items.compactMap { fresh[$0.id]?.frame }
+
+        func refreshAll() async -> [String: MenuItem] {
+            var map: [String: MenuItem] = [:]
+            for bundle in Set(items.map(\.bundle)) {
+                for item in await scan(bundle) where item.isVisibleOnBar {
+                    map[item.id] = item
+                }
+            }
+            return map
+        }
+
+        var fresh = await refreshAll()
+        let displays = displayFrames()
+
+        func matches(_ bar: CGRect, map: [String: MenuItem]) -> Bool {
+            let frames = items.compactMap { map[$0.id]?.frame }
             return frames.count == items.count && frames.allSatisfy { frame in
-                frame.width > 1 && frame.height > 1 && displayFrames().contains(where: { $0.contains(frame) && $0.contains(bar) }) &&
+                frame.width > 1 && frame.height > 1 && displays.contains(where: { $0.contains(frame) && $0.contains(bar) }) &&
                 abs(frame.midY - bar.midY) < max(frame.height, bar.height) &&
                 (side == .left ? frame.maxX <= bar.minX + 1 : frame.minX >= bar.maxX - 1)
-            // System controls can have overlapping accessibility hit rectangles.
-            // Their centers establish native order; hit padding is not visual overlap.
             } && zip(frames, frames.dropFirst()).allSatisfy { $0.midX < $1.midX }
         }
+
         guard let bar = anchor() else { return Set(items.map(\.bundle)) }
-        if matches(bar) { return [] }
-        let displays = displayFrames()
+        if matches(bar, map: fresh) { return [] }
+
         let blockedPreserved = items.filter { original in
             guard preservedIDs.contains(original.id) else { return false }
             guard let item = fresh[original.id] else { return true }
@@ -108,37 +129,67 @@ enum NativePlacement {
                 !displays.contains(where: { $0.contains(item.frame) && $0.contains(bar) })
         }
         guard blockedPreserved.isEmpty else { return Set(blockedPreserved.map(\.bundle)) }
+
         let focus = SettingsFocus(owners: Set(items.map(\.bundle)))
         var restoreFocus = false
         defer { if restoreFocus { focus.restore() } }
+
         let movable = items.filter { !preservedIDs.contains($0.id) }
         let sequence = side == .left ? movable : Array(movable.reversed())
+        var failedBundles = Set<String>()
+
         for original in sequence {
             guard !Task.isCancelled else { return [] }
             guard let bar = anchor() else { return Set(items.map(\.bundle)) }
-            let entries = await scan(original.bundle)
+            let entries = await scan(original.bundle).filter(\.isVisibleOnBar)
             guard let item = entries.first(where: { $0.id == original.id }),
                   item.frame.width > 1, item.frame.height > 1,
-                  displayFrames().contains(where: { $0.contains(item.frame) && $0.contains(bar) }),
+                  displays.contains(where: { $0.contains(item.frame) && $0.contains(bar) }),
                   abs(item.frame.midY - bar.midY) < max(item.frame.height, bar.height),
                   CGPreflightPostEventAccess(), NSEvent.pressedMouseButtons == 0,
-                  NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { continue }
+                  NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else {
+                failedBundles.insert(original.bundle)
+                continue
+            }
             let source = CGPoint(x: item.frame.midX, y: item.frame.midY)
             let destination = CGPoint(x: side == .left ? bar.minX - 8 : bar.maxX + 8, y: bar.midY)
-            guard await NativePointer.drag(from: source, to: destination) else { restoreFocus = false; break }
+            guard displays.contains(where: { $0.contains(destination) }) else {
+                failedBundles.insert(original.bundle)
+                continue
+            }
+            guard await NativePointer.drag(from: source, to: destination) else {
+                restoreFocus = false
+                failedBundles.insert(original.bundle)
+                break
+            }
             restoreFocus = true
-            try? await Task.sleep(for: .milliseconds(180))
+            // Closed-loop verification: confirm the moved item settled on the target side of Bar.
+            var settled = false
+            for _ in 0..<4 {
+                try? await Task.sleep(for: .milliseconds(80))
+                guard !Task.isCancelled, let currentBar = anchor() else { break }
+                if let updated = await scan(original.bundle).first(where: { $0.id == original.id && $0.isVisibleOnBar }) {
+                    let onSide = side == .left ? updated.frame.maxX <= currentBar.minX + 1 : updated.frame.minX >= currentBar.maxX - 1
+                    if onSide && abs(updated.frame.midX - source.x) > 1 {
+                        settled = true
+                        break
+                    }
+                }
+            }
+            if !settled {
+                Logger(subsystem: "com.liuchong.bar", category: "Ordering").info("Single-step placement did not confirm shift for \(original.bundle, privacy: .public)")
+            }
         }
-        fresh = [:]
-        for bundle in Set(items.map(\.bundle)) { for item in await scan(bundle) { fresh[item.id] = item } }
+
+        fresh = await refreshAll()
         if let bar = anchor() {
-            if matches(bar) { return [] }
+            if matches(bar, map: fresh) { return [] }
             let positions = items.enumerated().map { index, original in
                 "\(index):\(fresh[original.id]?.frame.minX ?? -1):\(fresh[original.id]?.frame.width ?? 0)"
             }.joined(separator: ",")
             Logger(subsystem: "com.liuchong.bar", category: "Ordering").notice("Order mismatch \(side.rawValue, privacy: .public) bar=\(bar.minX)-\(bar.maxX) entries=\(positions, privacy: .public)")
         }
-        return Set(items.map(\.bundle))
+        return failedBundles.isEmpty ? Set(items.map(\.bundle)) : failedBundles
     }
 
     private static func displayFrames() -> [CGRect] {
@@ -147,5 +198,4 @@ enum NativePlacement {
             return CGDisplayBounds(id.uint32Value)
         }
     }
-
 }

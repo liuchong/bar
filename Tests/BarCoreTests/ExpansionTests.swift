@@ -119,4 +119,28 @@ struct ExpansionTests {
         #expect(!StatusItemSnapshot.isNotificationChange(from: idle, to: restarted))
         #expect(StatusItemSnapshot.isNotificationChange(from: idle, to: widenedDot))
     }
+
+    @Test func visibilityRetryStateUsesBoundedExponentialBackoffAndResetsCleanly() {
+        var retry = VisibilityRetryState()
+        #expect(!retry.isInBackoff(now: 10))
+        #expect(retry.recordFailure(now: 10) == 3)
+        #expect(retry.isInBackoff(now: 12.5))
+        #expect(!retry.isInBackoff(now: 13.1))
+        #expect(retry.recordFailure(now: 20) == 10)
+        #expect(retry.isInBackoff(now: 29))
+        #expect(retry.recordFailure(now: 35) == 30)
+        #expect(retry.recordFailure(now: 70) == 30)
+        retry.reset()
+        #expect(retry.consecutiveFailures == 0)
+        #expect(!retry.isInBackoff(now: 70))
+    }
+
+    @Test func standaloneAppleMenuAppsAreRecognizedAsFixedSystemItems() {
+        #expect(SystemItemPolicy.isSystem("com.apple.weather.menu"))
+        #expect(!SystemItemPolicy.isManageable("com.apple.weather.menu"))
+        #expect(SystemItemPolicy.title("com.apple.weather.menu") == "天气")
+        #expect(!SystemItemPolicy.isSystem("com.apple.MenuBarAgent"))
+        #expect(SystemItemPolicy.isManageable("com.apple.menuextra.wifi"))
+        #expect(!SystemItemPolicy.isManageable("com.apple.menuextra.clock"))
+    }
 }

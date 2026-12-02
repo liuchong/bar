@@ -29,21 +29,26 @@ final class MenuBarImages {
         }
     }
 
-    /// AX can report final coordinates while the compositor is still animating.
-    /// Sample after a quiet interval, then discard a capture if its layout changed.
+    /// AX can report stale frames while an item is hidden or animating.
+    /// Require the item to be live-visible in MenuBarAgent, settle across a quiet interval,
+    /// and remain identical immediately after the screenshot capture.
     static func captureStable(_ items: [MenuItem], refresh: (String) async -> [MenuItem]) async throws -> [String: MenuBarImage] {
         guard !items.isEmpty else { return [:] }
         let ids = Set(items.map(\.id)), bundles = Set(items.map(\.bundle)).sorted()
         func snapshot() async -> [MenuItem] {
             var result: [MenuItem] = []
-            for bundle in bundles { result += await refresh(bundle).filter { ids.contains($0.id) } }
+            for bundle in bundles {
+                result += await refresh(bundle).filter {
+                    ids.contains($0.id) && $0.isVisibleOnBar && $0.frame.width > 1 && $0.frame.height > 1
+                }
+            }
             return result
         }
         var before = await snapshot()
         var best: [String: MenuBarImage] = [:]
-        for _ in 0..<5 {
+        for _ in 0..<6 {
             try Task.checkCancellation()
-            try await Task.sleep(for: .milliseconds(300))
+            try await Task.sleep(for: .milliseconds(250))
             let settled = await snapshot()
             let previous = Dictionary(before.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             let candidates = settled.filter { item in
@@ -60,7 +65,7 @@ final class MenuBarImages {
                     best[item.id] = glyph
                 }
                 before = after
-                if !settled.isEmpty, settled.allSatisfy({ best[$0.id] != nil }) { return best }
+                if ids.allSatisfy({ best[$0] != nil }) { return best }
             } else { before = settled }
         }
         return best
@@ -82,7 +87,8 @@ final class MenuBarImages {
             let bounds = CGDisplayBounds(display.displayID)
             let height = max(NSStatusBar.system.thickness, screen.safeAreaInsets.top, 24)
             let strip = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: height)
-            let visible = items.filter { strip.contains($0.frame) && $0.frame.width > 1 && $0.frame.height > 1 }
+            let visible = items.filter { $0.isVisibleOnBar && strip.contains($0.frame) && $0.frame.width > 1 && $0.frame.height > 1 }
+            guard !visible.isEmpty || items.isEmpty else { continue }
             let own = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
             let filter = SCContentFilter(display: display, excludingApplications: own, exceptingWindows: [])
             filter.includeMenuBar = true
@@ -121,8 +127,13 @@ final class MenuBarImages {
         }
     }
 
-    /// Estimate the wallpaper behind each pixel from the quiet top/bottom margins of its column.
-    /// Keep original color for colored status glyphs; monochrome glyphs become adaptive templates.
+    private nonisolated static func median3(_ a: Double, _ b: Double, _ c: Double) -> Double {
+        max(min(a, b), min(max(a, b), c))
+    }
+
+    /// Estimate the wallpaper behind each pixel from local 3-pixel median margins at top/bottom.
+    /// Preserve original color for colored glyphs and small high-saturation unread dots;
+    /// monochrome glyphs become adaptive templates.
     static func extract(_ image: CGImage, points: CGSize) -> MenuBarImage? {
         let w = image.width, h = image.height
         guard w > 2, h > 4, w < 2048, h < 256 else { return nil }
@@ -132,11 +143,17 @@ final class MenuBarImages {
                 bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else { return nil }
             context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-            var foreground = 0, colorful = 0, brightness = 0.0
+            func sampleMargin(x: Int, y: Int) -> [Double] {
+                let x0 = max(0, x - 1), x1 = x, x2 = min(w - 1, x + 1)
+                let i0 = (y * w + x0) * 4, i1 = (y * w + x1) * 4, i2 = (y * w + x2) * 4
+                return (0..<3).map { c in
+                    median3(Double(buffer[i0 + c]), Double(buffer[i1 + c]), Double(buffer[i2 + c]))
+                }
+            }
+            var foreground = 0, colorful = 0, vividAccent = 0, brightness = 0.0
             for x in 0..<w {
-                let top = x * 4, bottom = ((h - 1) * w + x) * 4
-                let start = (0..<3).map { Double(buffer[top + $0]) }
-                let end = (0..<3).map { Double(buffer[bottom + $0]) }
+                let start = sampleMargin(x: x, y: 0)
+                let end = sampleMargin(x: x, y: h - 1)
                 for y in 0..<h {
                     let i = (y * w + x) * 4, t = Double(y) / Double(h - 1)
                     let rgb = (0..<3).map { Double(buffer[i + $0]) }
@@ -156,13 +173,15 @@ final class MenuBarImages {
                             return zip(delta, direction).map { abs($0 - fraction * $1) }.max() ?? 0
                         }.min() ?? 255
                         if residual > 18 { colorful += 1 }
+                        let chroma = (rgb.max() ?? 0) - (rgb.min() ?? 0)
+                        if alpha > 0.75 && residual > 40 && chroma > 70 { vividAccent += 1 }
                     }
                     for c in 0..<3 { buffer[i + c] = UInt8(min(255, max(0, rgb[c] * alpha))) }
                     buffer[i + 3] = UInt8(alpha * 255)
                 }
             }
             guard foreground > 3 else { return nil }
-            let template = Double(colorful) / Double(foreground) < 0.12
+            let template = Double(colorful) / Double(foreground) < 0.12 && vividAccent < 6
             if template {
                 for i in stride(from: 0, to: buffer.count, by: 4) {
                     buffer[i] = buffer[i + 3]; buffer[i + 1] = buffer[i + 3]; buffer[i + 2] = buffer[i + 3]

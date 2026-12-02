@@ -52,12 +52,12 @@
         BARVisibilityLease *lease = [BARVisibilityLease new];
         lease.assertion = assertion;
         __block BOOL completed = NO;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (completed) return;
             completed = YES;
             [lease invalidate];
             completion(nil, [NSError errorWithDomain:@"Bar.Visibility" code:3
-                userInfo:@{NSLocalizedDescriptionKey: @"系统显隐服务响应超时。"}]);
+                userInfo:@{NSLocalizedDescriptionKey: @"系统显隐服务响应超时，稍后将自动重试。"}]);
         });
         [assertion activateWithConfiguration:configuration completionHandler:^(NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{

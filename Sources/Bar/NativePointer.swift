@@ -9,7 +9,7 @@ enum NativePointer {
     private static let tag: Int64 = 0x42617244726167
     private final class Session {
         let origin: CGPoint
-        let display: CGDirectDisplayID
+        let displays: [CGDirectDisplayID]
         var point: CGPoint
         var delta = CGPoint.zero
         var monitors: [Any] = []
@@ -17,12 +17,21 @@ enum NativePointer {
         let right: Bool
         var pressed = false
         let source = CGEventSource(stateID: .hidSystemState)
-        init(origin: CGPoint, source: CGPoint, display: CGDirectDisplayID, command: Bool, right: Bool) {
-            self.origin = origin; self.point = source; self.display = display
+        init(origin: CGPoint, source: CGPoint, displays: [CGDirectDisplayID], command: Bool, right: Bool) {
+            self.origin = origin; self.point = source; self.displays = displays
             self.command = command; self.right = right
         }
     }
     private static var session: Session?
+
+    private static func displayID(for point: CGPoint) -> CGDirectDisplayID {
+        var display = CGMainDisplayID()
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(point, 1, &display, &count) == .success, count > 0 {
+            return display
+        }
+        return CGMainDisplayID()
+    }
 
     static func cancel() {
         guard let current = session else { return }
@@ -32,7 +41,7 @@ enum NativePointer {
         let destination = CGPoint(x: current.origin.x + current.delta.x, y: current.origin.y + current.delta.y)
         CGWarpMouseCursorPosition(destination)
         CGAssociateMouseAndMouseCursorPosition(1)
-        CGDisplayShowCursor(current.display)
+        for display in current.displays { CGDisplayShowCursor(display) }
         let restored = CGEvent(source: nil)?.location ?? destination
         Logger(subsystem: "com.liuchong.bar", category: "Ordering").notice("Pointer restored; error=\(hypot(restored.x - destination.x, restored.y - destination.y))")
     }
@@ -52,12 +61,20 @@ enum NativePointer {
         }
         guard stable >= 7, !Task.isCancelled, session == nil,
               let origin = CGEvent(source: nil)?.location else { return nil }
-        let display = CGMainDisplayID()
-        guard CGDisplayHideCursor(display) == .success else { return nil }
-        guard CGAssociateMouseAndMouseCursorPosition(0) == .success else {
-            CGDisplayShowCursor(display); return nil
+        let targetDisplays = Array(Set([displayID(for: origin), displayID(for: source)]))
+        var hidden: [CGDirectDisplayID] = []
+        for display in targetDisplays {
+            guard CGDisplayHideCursor(display) == .success else {
+                for shown in hidden { CGDisplayShowCursor(shown) }
+                return nil
+            }
+            hidden.append(display)
         }
-        let current = Session(origin: origin, source: source, display: display, command: command, right: right)
+        guard CGAssociateMouseAndMouseCursorPosition(0) == .success else {
+            for display in hidden { CGDisplayShowCursor(display) }
+            return nil
+        }
+        let current = Session(origin: origin, source: source, displays: hidden, command: command, right: right)
         session = current
         let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged, .mouseMoved, .leftMouseDragged, .rightMouseDragged,
             .otherMouseDragged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]

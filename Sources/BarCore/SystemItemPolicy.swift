@@ -3,12 +3,20 @@ import Foundation
 /// System item identifiers verified against the current macOS menu-bar framework.
 public enum SystemItemPolicy {
     public static let prefix = "com.apple.menuextra."
+    public static let hostBundles: Set<String> = [
+        "com.apple.MenuBarAgent",
+        "com.apple.TextInputMenuAgent",
+        "com.apple.controlcenter",
+        "com.apple.systemuiserver"
+    ]
     public static let identifiers: [String: Int] = [
         prefix + "battery": 0, prefix + "bluetooth": 1, prefix + "clock": 2,
         prefix + "displays": 3, prefix + "textinput": 4, prefix + "volume": 5,
         prefix + "wifi": 6, prefix + "screenmirroring": 7, prefix + "controlcenter": 8
     ]
-    public static func isSystem(_ id: String) -> Bool { id.hasPrefix(prefix) }
+    public static func isSystem(_ id: String) -> Bool {
+        id.hasPrefix(prefix) || (id.hasPrefix("com.apple.") && !hostBundles.contains(id))
+    }
     public static func isManageable(_ id: String) -> Bool {
         identifiers[id] != nil && id != prefix + "clock" && id != prefix + "controlcenter"
     }
@@ -31,6 +39,9 @@ public enum SystemItemPolicy {
         case prefix + "wifi": "Wi-Fi"
         case prefix + "screenmirroring": "屏幕镜像"
         case prefix + "controlcenter": "控制中心"
+        case "com.apple.weather.menu": "天气"
+        case "com.apple.Spotlight": "聚焦搜索"
+        case "com.apple.Siri": "Siri"
         default: id
         }
     }
@@ -45,6 +56,9 @@ public enum SystemItemPolicy {
         case prefix + "wifi": "wifi"
         case prefix + "screenmirroring": "rectangle.on.rectangle"
         case prefix + "controlcenter": "switch.2"
+        case "com.apple.weather.menu": "cloud.sun"
+        case "com.apple.Spotlight": "magnifyingglass"
+        case "com.apple.Siri": "sparkles"
         default: "gearshape"
         }
     }

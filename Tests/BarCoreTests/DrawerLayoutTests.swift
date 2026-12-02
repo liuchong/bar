@@ -45,4 +45,24 @@ struct DrawerLayoutTests {
         #expect(positions[2].frame.maxX == positions[1].frame.minX)
         #expect(positions.allSatisfy { screen.contains($0.frame) })
     }
+
+    @Test func leftwardTopRowWrapsInsteadOfCoveringFrontmostApplicationMenus() {
+        let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let camera = CGRect(x: 764, y: 1085, width: 200, height: 32)
+        let positions = DrawerLayout.left(
+            widths: Array(repeating: 40, count: 16),
+            screen: screen,
+            anchor: CGRect(x: 1174, y: 1085, width: 24, height: 32),
+            cutout: camera,
+            height: 32,
+            leftBoundary: 560
+        )
+        let topY = screen.maxY - 32
+        let topRow = positions.filter { $0.frame.minY == topY }
+        let wrappedRows = positions.filter { $0.frame.minY < topY }
+        #expect(!topRow.isEmpty)
+        #expect(!wrappedRows.isEmpty)
+        #expect(topRow.allSatisfy { $0.frame.minX >= 560 })
+        #expect(topRow.allSatisfy { !$0.frame.intersects(camera) })
+    }
 }

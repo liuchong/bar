@@ -153,6 +153,31 @@ struct DrawerAppearanceIntegrationTests {
         #expect(glyph.dark)
     }
 
+    @Test @MainActor func monochromeGlyphWithSmallVividRedUnreadDotPreservesColor() throws {
+        let width = 32, height = 24
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                var r: UInt8 = 25, g: UInt8 = 28, b: UInt8 = 34
+                if (6..<20).contains(x) && (5..<19).contains(y) {
+                    r = 250; g = 250; b = 250
+                }
+                if (21..<25).contains(x) && (5..<9).contains(y) {
+                    r = 255; g = 59; b = 48
+                }
+                let idx = (y * width + x) * 4
+                bytes[idx] = r; bytes[idx + 1] = g; bytes[idx + 2] = b; bytes[idx + 3] = 255
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+        let source = try #require(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let glyph = try #require(MenuBarImages.extract(source, points: CGSize(width: width, height: height)))
+        #expect(!glyph.image.isTemplate)
+    }
+
     @Test @MainActor func topRowUsesExistingBackdropAndLowerRowBlurs() {
         let surface = DrawerSurfaceView(frame: CGRect(x: 0, y: 0, width: 100, height: 24))
         surface.configure(style: .left)

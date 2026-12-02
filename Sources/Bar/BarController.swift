@@ -26,6 +26,7 @@ final class BarController: NSObject, NSWindowDelegate {
     private var contrastTask: Task<Void, Never>?
     private var lastContrastSample = Date.distantPast
     private var lowerContrast: [Int: Bool] = [:]
+    private var lastIconState: (open: Bool, paused: Bool, style: ExpansionStyle)?
     private let lifecycleLog = Logger(subsystem: "com.liuchong.bar", category: "Lifecycle")
 
     init(model: AppModel) {
@@ -74,7 +75,7 @@ final class BarController: NSObject, NSWindowDelegate {
         }.store(in: &subscriptions)
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
             object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.drawerAnchor = nil; self?.render(); self?.model.scan() }
+                Task { @MainActor in self?.drawerAnchor = nil; self?.render(); self?.model.scan(mode: .visibleOnly) }
             }
         menuObservers.append(NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification,
             object: nil, queue: .main) { [weak self] _ in
@@ -84,9 +85,6 @@ final class BarController: NSObject, NSWindowDelegate {
             object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in if let self { self.trackingMenus = max(0, self.trackingMenus - 1); self.model.ownMenusTracking = max(0, self.model.ownMenusTracking - 1) } }
             })
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
         let menu = NSMenu()
         let appMenu = NSMenu()
         let aboutItem = NSMenuItem(title: "关于 Bar", action: #selector(aboutAction), keyEquivalent: "")
@@ -99,6 +97,24 @@ final class BarController: NSObject, NSWindowDelegate {
         let root = NSMenuItem(title: "Bar", action: nil, keyEquivalent: ""); root.submenu = appMenu
         menu.addItem(root); NSApp.mainMenu = menu
         render()
+    }
+
+    private var needsTickTimer: Bool {
+        let hasAutomatic = ItemSide.allCases.contains { model.configuration.behavior(for: $0) == .automatic }
+        return (model.trusted && !model.paused && (hasAutomatic || expanded)) || model.menuIsActive
+    }
+
+    private func syncTickTimer() {
+        if needsTickTimer {
+            if timer == nil {
+                timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+                    Task { @MainActor in self?.tick() }
+                }
+            }
+        } else if let existing = timer {
+            existing.invalidate()
+            timer = nil
+        }
     }
 
     @objc private func clicked() {
@@ -124,10 +140,25 @@ final class BarController: NSObject, NSWindowDelegate {
         let open = expanded && model.trusted && !model.paused
         model.setExpanded(open)
         let iconStyle = states[.left]?.expanded == true && !model.entries(on: .left).isEmpty ? style : .below
-        status.button?.image = Brand.menuIcon(expanded: open, paused: model.paused, style: iconStyle)
-        if !open { drawerAnchor = nil; lastContrastSample = .distantPast }
-        guard open, model.visibilitySettled, !model.menuIsActive,
-              let button = status.button, let window = button.window, !model.collected.isEmpty else { hidePanels(); return }
+        let nextIconState = (open: open, paused: model.paused, style: iconStyle)
+        if lastIconState?.open != nextIconState.open ||
+           lastIconState?.paused != nextIconState.paused ||
+           lastIconState?.style != nextIconState.style {
+            lastIconState = nextIconState
+            status.button?.image = Brand.menuIcon(expanded: open, paused: model.paused, style: iconStyle)
+        }
+        syncTickTimer()
+        if !open {
+            drawerAnchor = nil
+            lastContrastSample = .distantPast
+            hidePanels()
+            return
+        }
+        guard model.visibilitySettled, !model.menuIsActive,
+              let button = status.button, let window = button.window, !model.collected.isEmpty else {
+            hidePanels()
+            return
+        }
         let screen = window.screen ?? NSScreen.main!
         let currentAnchor = window.convertToScreen(button.convert(button.bounds, to: nil))
         if drawerAnchor == nil { drawerAnchor = currentAnchor }
@@ -138,7 +169,8 @@ final class BarController: NSObject, NSWindowDelegate {
         let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
         let nativeScreen = displayID.map { CGDisplayBounds($0) }
         let nativePins = model.nativePreservedItems.filter { item in
-            nativeScreen?.contains(item.frame) == true && item.frame.width > 1 && item.frame.height > 1 &&
+            item.isVisibleOnBar && nativeScreen?.contains(item.frame) == true &&
+                item.frame.width > 1 && item.frame.height > 1 &&
                 item.frame.minY < (nativeScreen?.minY ?? 0) + height
         }
         let leftPinned = nativePins.filter { $0.frame.maxX <= anchor.minX + 1 }
@@ -152,9 +184,17 @@ final class BarController: NSObject, NSWindowDelegate {
                 cutout = CGRect(x: left.maxX, y: screen.frame.maxY - height,
                                 width: right.minX - left.maxX, height: height)
             }
-            let placements = DrawerLayout.left(widths: ordered.map(\.width), screen: screen.frame,
-                                               anchor: CGRect(x: leftEdge, y: anchor.minY, width: anchor.width, height: anchor.height), cutout: cutout, height: height)
-                .sorted { $0.frame.minY == $1.frame.minY ? $0.frame.minX < $1.frame.minX : $0.frame.minY > $1.frame.minY }
+            let menuMaxX: CGFloat? = nativeScreen.flatMap { bounds in
+                model.frontmostAppMenuMaxX(on: bounds).map { $0 + 8 }
+            }
+            let placements = DrawerLayout.left(
+                widths: ordered.map(\.width),
+                screen: screen.frame,
+                anchor: CGRect(x: leftEdge, y: anchor.minY, width: anchor.width, height: anchor.height),
+                cutout: cutout,
+                height: height,
+                leftBoundary: menuMaxX
+            ).sorted { $0.frame.minY == $1.frame.minY ? $0.frame.minX < $1.frame.minX : $0.frame.minY > $1.frame.minY }
             for placement in placements {
                 if let last = groups.last, abs(last.frame.maxX - placement.frame.minX) < 1,
                    last.frame.minY == placement.frame.minY {
@@ -162,8 +202,6 @@ final class BarController: NSObject, NSWindowDelegate {
                 } else { groups.append((placement.frame, [ordered[placement.index]])) }
             }
         } else {
-            // The button can be shorter than the system bar (especially on a camera display).
-            // Start below the full menu-bar region, rather than below the button's inset bounds.
             let menuBarBottom = min(screen.frame.maxY - height, screen.visibleFrame.maxY)
             var row: [DrawerEntry] = [], width: CGFloat = 0
             let maximum = max(116, anchor.midX - screen.frame.minX - 8)
@@ -182,7 +220,6 @@ final class BarController: NSObject, NSWindowDelegate {
             }
             appendRow()
         }
-        // Lower rows share Bar's center. Native icons above them do not reserve horizontal space below.
         let rightMaximum = max(116, screen.frame.maxX - anchor.midX - 8)
         var rightRow: [DrawerEntry] = [], rightWidth: CGFloat = 0, rightRowIndex = 0
         func appendRightRow() {
@@ -204,7 +241,10 @@ final class BarController: NSObject, NSWindowDelegate {
         appendRightRow()
         while panels.count < groups.count { panels.append(makePanel()) }
         for (index, panel) in panels.enumerated() {
-            guard index < groups.count else { panel.orderOut(nil); continue }
+            guard index < groups.count else {
+                if panel.isVisible { panel.orderOut(nil) }
+                continue
+            }
             let group = groups[index]
             let background = panel.contentView as! DrawerSurfaceView
             let isLowerRow = group.frame.maxY < screen.frame.maxY - height
@@ -214,7 +254,6 @@ final class BarController: NSObject, NSWindowDelegate {
                 leftEdge: !neighbors.contains { abs($0.element.frame.maxX - group.frame.minX) < 0.5 },
                 rightEdge: !neighbors.contains { abs($0.element.frame.minX - group.frame.maxX) < 0.5 })
             panel.hasShadow = false
-            let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
             let dark = (isLowerRow ? lowerContrast[index] : nil)
                 ?? displayID.flatMap { MenuBarImages.backgroundDark[$0] }
             panel.appearance = dark.map { NSAppearance(named: $0 ? .darkAqua : .aqua)! } ?? button.effectiveAppearance
@@ -243,11 +282,16 @@ final class BarController: NSObject, NSWindowDelegate {
             guard let samples = try? await DrawerContrast.sample(frames), !Task.isCancelled,
                   let self,
                   self.panels.filter(\.isVisible).map(\.frame) == frames else { return }
+            var changed = false
             for (index, value) in samples.enumerated() {
                 guard let value else { continue }
-                self.lowerContrast[index] = DrawerContrast.prefersLight(luminance: value, previous: self.lowerContrast[index])
+                let next = DrawerContrast.prefersLight(luminance: value, previous: self.lowerContrast[index])
+                if self.lowerContrast[index] != next {
+                    self.lowerContrast[index] = next
+                    changed = true
+                }
             }
-            self.render()
+            if changed { self.render() }
         }
     }
 
@@ -262,7 +306,12 @@ final class BarController: NSObject, NSWindowDelegate {
         panel.contentView = DrawerSurfaceView()
         return panel
     }
-    private func hidePanels() { panels.forEach { $0.orderOut(nil) } }
+
+    private func hidePanels() {
+        for panel in panels where panel.isVisible {
+            panel.orderOut(nil)
+        }
+    }
 
     private func pointerInMenuBar(_ point: NSPoint) -> Bool {
         NSScreen.screens.contains { screen in
@@ -273,12 +322,25 @@ final class BarController: NSObject, NSWindowDelegate {
 
     private func tick() {
         let point = NSEvent.mouseLocation
-        refreshContrast()
+        if expanded { refreshContrast() }
         if Date().timeIntervalSince(lastTick) >= 0.3 {
-            lastTick = Date(); model.pollMenu(pointerInBar: pointerInMenuBar(point))
-            if expanded && style == .left { model.pollExternalMenus() }
+            lastTick = Date()
+            if model.menuIsActive {
+                model.pollMenu(pointerInBar: pointerInMenuBar(point))
+            }
+            if expanded && style == .left {
+                model.pollExternalMenus()
+            }
         }
-        guard model.trusted, !model.paused else { return }
+        guard model.trusted, !model.paused else {
+            syncTickTimer()
+            return
+        }
+        let hasAutomatic = ItemSide.allCases.contains { model.configuration.behavior(for: $0) == .automatic }
+        guard hasAutomatic else {
+            syncTickTimer()
+            return
+        }
         var inside = panels.contains { $0.isVisible && $0.frame.insetBy(dx: -6, dy: -6).contains(point) }
         if let window = status.button?.window {
             let region = window.frame.insetBy(dx: -6, dy: -6)
@@ -309,9 +371,11 @@ final class BarController: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         settings?.makeKeyAndOrderFront(nil)
         lifecycleLog.notice("Settings opened with Dock presence")
+        model.syncImagePermissionIfChanged()
         render()
-        model.scan()
+        model.scan(mode: .full)
     }
+
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === settings else { return }
         lifecycleLog.notice("Settings closed; menu-bar app remains running")
@@ -321,10 +385,12 @@ final class BarController: NSObject, NSWindowDelegate {
             self.render()
         }
     }
+
     func windowDidResignKey(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === settings else { return }
         lifecycleLog.info("Settings resigned key; visible=\(window.isVisible), minimized=\(window.isMiniaturized)")
     }
+
     private func showContextMenu() {
         let menu = NSMenu()
         add("Bar 设置…", to: menu, action: #selector(settingsAction))
@@ -356,6 +422,7 @@ final class BarController: NSObject, NSWindowDelegate {
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
         contextOpen = false
     }
+
     @discardableResult private func add(_ title: String, to menu: NSMenu, action: Selector) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self
         let symbol: String
@@ -368,8 +435,10 @@ final class BarController: NSObject, NSWindowDelegate {
         }
         item.image = Brand.symbol(symbol); menu.addItem(item); return item
     }
+
     @objc private func aboutAction() { NSApp.orderFrontStandardAboutPanel(options: [.applicationIcon: Brand.applicationIcon]) }
     @objc private func settingsAction() { showSettings() }
+
     private func toggleDrawers() {
         let mutable = ItemSide.allCases.filter { model.configuration.behavior(for: $0) != .always }
         let close = mutable.contains { states[$0]?.expanded == true }
@@ -379,6 +448,7 @@ final class BarController: NSObject, NSWindowDelegate {
             else if states[side]?.expanded != true { states[side]?.toggle(mode) }
         }
     }
+
     @objc private func toggleAction() { toggleDrawers(); render() }
     @objc private func columnToggleAction(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let side = ItemSide(rawValue: raw) else { return }
@@ -388,8 +458,11 @@ final class BarController: NSObject, NSWindowDelegate {
     @objc private func behaviorAction(_ sender: NSMenuItem) { model.update { $0.behavior = ExpansionBehavior.allCases[sender.tag]; $0.columnBehaviors = [:] } }
     @objc private func styleAction(_ sender: NSMenuItem) { model.update { $0.style = ExpansionStyle.allCases[sender.tag] } }
     @objc private func quitAction() { NSApp.terminate(nil) }
+
     func shutdown() {
-        timer?.invalidate(); contrastTask?.cancel(); hidePanels()
+        timer?.invalidate(); timer = nil
+        contrastTask?.cancel(); contrastTask = nil
+        hidePanels()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         for observer in menuObservers { NotificationCenter.default.removeObserver(observer) }
         model.shutdown()

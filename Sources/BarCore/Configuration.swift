@@ -315,6 +315,33 @@ public struct ExpansionState: Sendable {
     }
 }
 
+public struct VisibilityRetryState: Equatable, Sendable {
+    public private(set) var consecutiveFailures = 0
+    public private(set) var retryAfter: Double = 0
+    public init() {}
+
+    public func isInBackoff(now: Double) -> Bool {
+        consecutiveFailures > 0 && now < retryAfter
+    }
+
+    public mutating func recordFailure(now: Double) -> Double {
+        consecutiveFailures += 1
+        let delay: Double
+        switch consecutiveFailures {
+        case 1: delay = 3
+        case 2: delay = 10
+        default: delay = 30
+        }
+        retryAfter = now + delay
+        return delay
+    }
+
+    public mutating func reset() {
+        consecutiveFailures = 0
+        retryAfter = 0
+    }
+}
+
 public struct ConfigurationStore {
     public let url: URL
     public init(url: URL) { self.url = url }

@@ -20,17 +20,22 @@ public enum DrawerLayout {
     }
 
     public static func left(widths: [CGFloat], screen: CGRect, anchor: CGRect,
-                            cutout: CGRect?, height: CGFloat) -> [DrawerPlacement] {
+                            cutout: CGRect?, height: CGFloat,
+                            leftBoundary: CGFloat? = nil) -> [DrawerPlacement] {
         var x = min(anchor.minX, screen.maxX) - 2
-        var y = screen.maxY - height
+        let topY = screen.maxY - height
+        var y = topY
         let padding: CGFloat = 6
+        let topRowMinX = max(screen.minX + padding, min(leftBoundary ?? (screen.minX + padding), anchor.minX - 24))
         return widths.enumerated().map { index, raw in
             let width = min(max(22, raw), screen.width - padding * 2)
             if let cutout, y + height > cutout.minY, x > cutout.minX, x - width < cutout.maxX {
                 x = cutout.minX - 4
             }
-            // A physically full row continues below; no icon is put behind an overflow arrow.
-            if x - width < screen.minX + padding {
+            let minX = y == topY ? topRowMinX : screen.minX + padding
+            // A physically full row continues below; no icon is put behind an overflow arrow
+            // or drawn on top of the active application's left-side menu bar.
+            if x - width < minX {
                 x = min(anchor.minX - 2, screen.maxX - padding); y -= height
             }
             x -= width

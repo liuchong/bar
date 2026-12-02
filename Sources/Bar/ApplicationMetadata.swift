@@ -1,7 +1,6 @@
 import AppKit
 
-@MainActor
-struct ApplicationMetadata {
+struct ApplicationMetadata: @unchecked Sendable {
     let name: String
     let icon: NSImage
 
